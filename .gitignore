@@ -7,6 +7,7 @@
 *.lib
 *.dll
 *.so
+/tracer
 
 # CUDA build artifacts
 *.cubin
@@ -23,6 +24,21 @@ build/
 bin/
 out/
 cmake-build-*/
+
+# Generated rendering outputs
+gallery-run-*/
+*.ppm
+*.pfm
+*.partial
+
+# Progressive rendering checkpoints
+checkpoints/
+*.ckpt
+*.checkpoint
+*.ckpt.lock
+*.checkpoint.lock
+*.atckpt
+*.atckpt.lock
 
 # Debugging and profiling
 core
@@ -42,5 +58,6 @@ desktop.ini
 
 # Temporary files
 *.tmp
+*.tmp.*
 *.bak
 *~

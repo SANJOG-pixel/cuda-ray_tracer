@@ -38,33 +38,9 @@
 
 ## Overview
 
-This project is a **GPU-accelerated path tracer written from scratch in C++ and NVIDIA CUDA**.
+AetherTrace is a **GPU-accelerated path tracer written from scratch in C++17 and NVIDIA CUDA**. It combines Monte Carlo light transport, physically based materials, and device-side scene construction for a hand-built **industrial / sci-fi atrium**.
 
-It began with basic ray tracing and evolved into a rendering system covering both **physically based rendering** and **GPU systems programming**.
-
-The renderer includes:
-
-- Monte Carlo path tracing
-- CUDA GPU parallel rendering
-- BVH + AABB acceleration
-- Lambertian cosine-weighted sampling
-- Multiple spherical-light sampling
-- Mixture PDFs
-- Next Event Estimation (NEE)
-- GGX / Cook-Torrance metallic BRDF
-- Fresnel reflection and refraction
-- Dielectric / glass materials
-- Emissive materials
-- Russian roulette termination
-- Custom triangles and triangular prisms
-- Rotated geometry
-- Persistent CURAND states
-- GPU-side scene construction
-- Batched sample accumulation
-- CUDA event-based GPU timing
-- GPU-oriented traversal/cache optimizations
-
-The final showcase is a deliberately built **industrial / sci-fi atrium** rather than an introductory random-sphere scene.
+The integrator combines cosine-weighted diffuse sampling, GGX visible-normal sampling, and explicit light sampling. Registered emitters use multiple importance sampling (MIS) to balance light samples against BSDF hits. Persistent per-pixel random state and FP64 linear accumulation support batched rendering, with checkpoint and tile controls for long renders.
 
 ---
 
@@ -105,20 +81,19 @@ CUDA Ray Tracer
 | 🌳 BVH | Hierarchical scene traversal that rejects large groups of primitives. |
 | 📦 AABB | Slab-based bounding-box intersection for BVH nodes. |
 | 🌤️ Lambertian | Cosine-weighted diffuse importance sampling. |
-| 💡 Multiple Lights | Six visible emitters plus ten illumination-only area-light samples. |
-| 📐 Diffuse Sampling | Cosine-weighted path continuation. |
-| 🔦 NEE | Power-weighted direct estimation with shadow rays on diffuse and glossy surfaces. |
-| ✨ GGX / Cook-Torrance | Microfacet metallic BRDF with Fresnel and Smith masking. |
+| 💡 Multiple Lights | Eleven physical spheres, five registered rectangular faces, and five virtual spherical fills. |
+| 🔦 NEE and MIS | Direct light sampling with shadow rays and power-heuristic weighting for registered emitters. |
+| ✨ GGX / Cook-Torrance | Microfacet metallic BRDF with visible-normal sampling, Fresnel, and Smith masking-shadowing. |
 | 💎 Dielectric | Reflection, refraction, Fresnel, and total internal reflection. |
 | 🔆 Emission | Emissive materials and visible architectural light accents. |
 | 🎲 Russian Roulette | Probabilistic termination of low-contribution paths. |
 | 🔺 Custom Geometry | Triangles, triangular prisms, and rotated objects. |
-| 🧹 Floor Denoising | Edge-aware output filtering reduces path noise on the reflective foreground floor. |
+| 💾 Progressive Rendering | Batched FP64 accumulation, tile rendering, and Linux checkpoint/resume. |
 | 🎰 CURAND | Persistent per-pixel random states. |
 | 🧠 GPU Scene Construction | Device-side construction of geometry/material objects. |
-| 🚀 GPU Optimizations | BVH traversal, cached inverse directions, precomputed triangle data, constant-memory lights, and reduced launch overhead. |
+| 🚀 GPU Optimizations | BVH traversal, precomputed triangle normals, constant-memory lights, and bounded batch launches. |
 | ⏱️ GPU Timing | CUDA events report render-kernel time. |
-| 🖼️ Binary PPM | P6 output reduces CPU-side formatting overhead. |
+| 🖼️ Image Output | Binary P6 PPM and optional ungraded linear RGB PFM. |
 
 ---
 
@@ -167,18 +142,18 @@ The default beauty preset intentionally avoids heavy atmospheric haze.
 
 ## Scene Geometry
 
-The current architectural layer contains **82 top-level solids**:
+The current architectural layer contains **89 top-level solids**:
 
 | Geometry | Count |
 |---|---:|
-| Cuboids | 67 |
+| Cuboids | 74 |
 | Standalone triangle faces | 12 |
 | Triangular-prism objects | 3 |
-| **Top-level architectural solids** | **82** |
+| **Top-level architectural solids** | **89** |
 
 Each triangular prism contains eight internal triangles, but is represented as one top-level compound object.
 
-The scene also contains a deliberately positioned spherical layer and 16 spherical light samples. Six are visible emitter geometry (the overhead key and five stair lights); the remaining ten are illumination-only samples and do not create floating visible orbs.
+The spherical layer includes 11 physical emitters among the scene’s spheres. Five additional virtual spheres contribute illumination through sampling. Five architectural faces act as registered rectangular emitters and are included in the solid counts above.
 
 ---
 
@@ -222,7 +197,7 @@ The scene also contains a deliberately positioned spherical layer and 16 spheric
                 +-------------+-------------+
                 |             |             |
                 v             v             v
-            Materials     Light Sampling    NEE
+            Materials     Light Sampling   NEE + MIS
                 |             |             |
                 +-------------+-------------+
                               |
@@ -230,7 +205,7 @@ The scene also contains a deliberately positioned spherical layer and 16 spheric
                      Russian Roulette
                               |
                               v
-                       Pixel Accumulation
+                     FP64 RGB Accumulation
                               |
                               v
                        GPU Framebuffer
@@ -239,37 +214,33 @@ The scene also contains a deliberately positioned spherical layer and 16 spheric
                         GPU -> CPU Copy
                               |
                               v
-                Tone Mapping / Gamma / 8-bit Output
-                              |
-                              v
-                          image.ppm
+                 +------------+-------------+
+                 |                          |
+                 v                          v
+          Linear RGB PFM             Display Grade / Gamma
+            (optional)                      |
+                                            v
+                                       Binary P6 PPM
 ```
 
 ---
 
 ## Path Tracing
 
-The renderer is based on the rendering equation:
+At a surface, the rendering equation combines emitted and reflected radiance.
 
 ```math
-L_o(x,\omega_o)=L_e(x,\omega_o)+\int_{\Omega}f_r(x,\omega_i,\omega_o)L_i(x,\omega_i)\cos\theta_i\,d\omega_i
+L_o(x,\omega_o)=L_e(x,\omega_o)+\int_{\Omega^+} f_r(x,\omega_i,\omega_o)L_i(x,\omega_i)(n\cdot\omega_i)\,d\omega_i
 ```
 
-Monte Carlo sampling estimates the integral using the sampled-direction estimator:
+For a sampled reflection direction, the Monte Carlo continuation factor multiplies the current path throughput $\beta$. The renderer averages $S$ camera-path samples per pixel.
 
 ```math
-L_o \approx \frac{f_r(\omega_i,\omega_o)L_i(\omega_i)|\cos\theta|}{p(\omega_i)}
+\widehat L_{\mathrm{pixel}} = \frac{1}{S}\sum_{s=1}^{S} L_s,\qquad
+\beta_{\mathrm{next}}=\beta\,\frac{f_r(\omega_i,\omega_o)\max(0,n\cdot\omega_i)}{p_B(\omega_i)}
 ```
 
-The iterative CUDA path maintains a throughput term and propagates each ray through successive intersections.
-
-For diffuse PDF paths:
-
-```cpp
-curr_attenuated *= brdf * (cosine / pdf_val);
-```
-
-The current hard path limit is 30 bounces, with Russian roulette beginning after depth 4.
+The iterative integrator adds direct lighting and reachable emission to the radiance estimate. It uses a **24-interaction limit** and begins Russian roulette at **zero-based depth 4**. Surviving paths divide their throughput by their survival probability.
 
 ---
 
@@ -285,7 +256,6 @@ f_r=\frac{\rho}{\pi}
 
 with cosine-weighted sampling:
 
-
 ```math
 p(\omega)=\frac{\cos\theta}{\pi}
 ```
@@ -298,15 +268,23 @@ Metallic surfaces use a microfacet model:
 f_r=\frac{D(h)F(v,h)G(l,v,h)}{4(n\cdot l)(n\cdot v)}
 ```
 
-The implementation includes GGX distribution, Fresnel response, Smith masking-shadowing, roughness control, half-vector sampling, and GGX PDF evaluation.
+The implementation uses the isotropic GGX distribution, Schlick Fresnel with RGB reflectance, and separable Smith masking-shadowing. Roughness controls the width of the lobe. GGX visible normals supply the reflection directions and matching PDFs.
 
 ### Dielectric / Glass
 
-Glass-like materials support reflection, refraction, Fresnel probability, and total internal reflection.
+Dielectrics are delta interfaces. They use Snell refraction and Schlick reflectance for branch selection, with total internal reflection when the transmitted direction is infeasible. Except for total internal reflection, the reflection branch uses Schlick’s approximation for refractive index $i_r$ and incidence cosine $c$. An index-matched interface transmits directly.
+
+```math
+R(c)=R_0+(1-R_0)(1-c)^5,\qquad R_0=\left(\frac{1-i_r}{1+i_r}\right)^2.
+```
+
+With $\eta=\eta_i/\eta_t$, the radiance-mode transmission branch carries an $\eta^2$ throughput factor.
+
+Selected glass faces use an RGB reflective film. If the film reflection branch is drawn with probability $q$, it carries $R/q$ for RGB film reflectance $R$. The complementary branch carries $(1-R)/(1-q)$ in addition to the underlying dielectric transport. This pairs the film's reflected and transmitted shares.
 
 ### Emissive Materials
 
-Emissive surfaces directly contribute radiance when reached by the path estimator and are also represented by the scene's spherical light-sampling system.
+Emissive surfaces contribute radiance when reached by the path. Registered physical spheres and rectangle faces also have matching light-sampling entries and emitter identities for MIS.
 
 ### Optional Volumetric Support
 
@@ -322,53 +300,54 @@ This keeps the main render clean and avoids unnecessary stochastic volume work a
 
 ## Importance Sampling
 
-Diffuse surfaces use cosine-weighted sampling:
+Lambertian continuation samples the cosine-weighted hemisphere. Metal samples the GGX distribution of microfacet normals visible from the view direction. With $v$ and $\ell$ pointing away from the surface, $h=\operatorname{normalize}(v+\ell)$ and $\alpha=\mathrm{roughness}^2$.
 
 ```text
-                Cosine PDF
-                    |
-                    v
-            Diffuse continuation
+Surface hit
+  +--> Lambertian --> cosine hemisphere --> diffuse direction
+  +--> Metal -------> view-stretched GGX --> visible normal h --> reflect about h
 ```
+
+For an above-surface reflection, the visible-normal PDF and the corresponding solid-angle PDF are
 
 ```math
-p(\omega)=\frac{\cos\theta}{\pi}
+p_h(h\mid v)=\frac{D(h)G_1(v)(v\cdot h)}{n\cdot v},\qquad
+p_B(\ell\mid v)=\frac{p_h(h\mid v)}{4(v\cdot h)}
+=\frac{D(h)}{2\left(c+\sqrt{c^2+\alpha^2(1-c^2)}\right)},\qquad c=n\cdot v.
 ```
 
-Direct illumination is estimated separately with one power-weighted area-light sample and a visibility ray per non-delta surface.
+The same reflection PDF is used for sampled metal continuation and for evaluating the competing BSDF proposal during direct lighting.
 
 ---
 
 ## Multiple-Light Sampling and NEE
 
-The showcase samples 16 spherical lights:
-
-| Group | Count | Purpose |
+| Group | Count | Transport |
 |---|---:|---|
-| Overhead key and staircase emitters | 6 | Visible emitter geometry |
-| Right-side, camera-side, and floor fills | 10 | Illumination-only samples; no visible floating spheres |
-| **Total** | **16** | |
+| Overhead key, stair fixtures, and display bulbs | 11 | Registered spherical geometry, sampled by NEE and reachable by BSDF continuation |
+| Virtual spherical fills | 5 | Illumination-only shells with a two-sided sampling model |
+| Rectangular fixtures | 5 | Registered emitting faces, sampled by NEE and reachable by BSDF continuation |
 
-Broad neutral fills are kept low to preserve the dark atrium; warm and cyan practicals provide localized color. Display exposure is `0.55` with a modest saturation boost, and an edge-aware filter is applied only to the reflective foreground floor.
+One light is selected at each non-delta interaction. The sphere group has approximately 55% of the selection mass and uses square-root area-times-luminance weights blended with a uniform component. Rectangles share the remaining mass uniformly. The host uploads thresholds on the 32-bit CURAND lattice and precomputes the actual selection PMFs used in PDF evaluation.
 
-At each non-delta surface, one light is selected with probability proportional to its approximate emitted power. A point on that sphere is sampled, and a shadow ray checks visibility before the direct contribution is added. Diffuse continuation uses a cosine-weighted PDF, and its next-hit emission is suppressed to avoid counting the NEE contribution twice.
+For uniform area sampling on a sphere or rectangle, the PDF for the selected endpoint includes the emitter-selection probability $q_j$.
+
+```math
+p_L=\frac{q_j\,\|y-x\|^2}{A_j\,|n_y\cdot(-\omega_i)|},\qquad
+w_L=\frac{p_L^2}{p_L^2+p_B^2},\qquad
+w_B=\frac{p_B^2}{p_L^2+p_B^2}.
+```
+
+Physical endpoints require a positive emitter-side cosine. With visibility established, the light-sampled surface contribution is $\beta f_r L_e \max(0,n\cdot\omega_i)w_L/p_L$. A BSDF ray that reaches the same registered face uses the complementary MIS weight $w_B$. Camera hits, delta-chain hits, and emission without a competing light proposal receive full weight. At the depth limit only the light proposal is available.
 
 ```text
-Surface Hit
-    |
-    v
-Select Light
-    |
-    v
-Sample Light Point
-    |
-    v
-Shadow Ray
-    |
-    +--> Blocked --> no direct contribution
-    |
-    +--> Visible --> BRDF + geometry + light
+Non-delta surface
+  +--> Registered light --> area sample --> visible endpoint --> light MIS weight
+  +--> BSDF continuation --> registered emitter hit ---------> BSDF MIS weight
+  +--> Virtual fill -----> area sample or glossy shell query -> weighted fill
 ```
+
+Virtual spheres have no ordinary emissive hit and receive no registered-emitter MIS weight. At a continuing glossy interaction, the renderer reuses the sampled BSDF direction to query the chosen virtual shell. Each positive, unblocked crossing contributes with the BSDF throughput and inverse light-selection probability. Diffuse and terminal-bounce interactions retain explicit area sampling for these fills.
 
 ---
 
@@ -401,7 +380,7 @@ After a closer hit is found, the traversal range is reduced so farther intersect
 
 The important architectural optimization is that the custom industrial geometry is also spatially accelerated instead of being left as one large flat list.
 
-The ray representation additionally caches inverse direction values so AABB traversal can reuse them across many node tests.
+The current AABB test computes slab intersections with double-precision division. Cached inverse directions belonged to an earlier implementation.
 
 ---
 
@@ -429,7 +408,7 @@ The compound prism retains the closest valid intersection and exposes one top-le
 
 ### Rotated Geometry
 
-Y- and Z-axis rotation wrappers transform rays into local object space and transform positions/normals back into world space. Their AABBs are rebuilt from transformed bounding-box corners.
+Y- and Z-axis rotation wrappers transform rays into local object space and return hit positions and normals in world space. Their AABBs enclose the transformed corners.
 
 ---
 
@@ -469,20 +448,36 @@ Each thread loads its RNG state, generates camera samples, traces paths, accumul
 
 ## CURAND and Batched Rendering
 
-Random numbers are required for pixel jitter, cosine sampling, light selection, spherical-light sampling, GGX sampling, Fresnel decisions, Russian roulette, and optional volume sampling.
+Each pixel retains its XORWOW CURAND state between launches. The normal preset uses 128 SPP in batches of eight, the preview defaults to eight SPP in batches of four, and custom renders accept a batch size. Each pixel accumulates linear RGB in FP64. Custom renders add samples in sequence across batch and resume boundaries.
 
-One `curandState` is stored per pixel and persists between rendering batches.
+### Progressive Rendering and Checkpointing
 
-The showcase currently uses:
-
-```cpp
-const int samples_per_pixel = 128;
-const int samples_per_batch = samples_per_pixel;
+```text
+Full-frame geometry, seed, and tile bounds
+                 |
+     Initialize state or load checkpoint
+                 |
+        Validate and restore on resume
+                 |
+                 v
+      Trace the next CUDA sample batch <-------------------+
+                 |                                         |
+      Update FP64 RGB sums and XORWOW state                |
+                 |                                         |
+      At a save boundary, copy and publish state          |
+                 |                                         |
+      Target reached or stop requested? -- no -------------+
+                 |
+                yes
+                 v
+       Write display PPM and optional linear PFM
 ```
 
-so the default reference render uses one 128-SPP batch.
+A checkpoint stores completed SPP and, for each pixel, three FP64 sums, the diagnostic count, and the six XORWOW words used by the uniform generator. The reader checks the version, payload length, FNV-1a checksum, source and integrator identity, CUDA runtime version, GPU compute capability, seed, full-frame dimensions, tile and framing. Resume with a target SPP greater than the stored count and keep the CUDA toolchain and build options fixed.
 
-For longer renders on a display-attached Windows GPU, a batch size of 16 or 32 can be used without changing the total target SPP.
+Tiles use global pixel coordinates for camera jitter and RNG sequence numbering. The origin is at the lower left of the full image. Output contains only the requested tile.
+
+With checkpointing enabled, a planned stop can shorten a batch to reach the exact requested SPP. SIGINT or SIGTERM requests a stop at a completed batch boundary. The renderer holds a per-checkpoint file lock on Linux, syncs a temporary file in the target directory, atomically renames it, and syncs the parent directory. A clean stop also writes the partial image averaged over completed SPP.
 
 ---
 
@@ -494,13 +489,9 @@ The optimization pass is designed to reduce redundant work without intentionally
 
 The architectural solids are spatially organized, reducing unnecessary primitive intersection tests.
 
-### Cached inverse ray directions
-
-The reciprocal of each ray-direction component is computed once and reused during AABB traversal.
-
 ### Precomputed triangle data
 
-Static triangle edge vectors and face normals are stored instead of recomputed for every ray.
+Triangle objects retain edge vectors and face normals computed during construction.
 
 ### Zero-aperture camera fast path
 
@@ -514,11 +505,11 @@ so the camera skips unnecessary lens-disk random sampling when depth of field is
 
 ### Constant-memory light table
 
-The ten immutable spherical-light records are uploaded once to CUDA constant memory and reused throughout rendering.
+Sphere and rectangle metadata, integer selection thresholds and matching probabilities are uploaded to CUDA constant memory before rendering.
 
-### Reduced launch overhead
+### Batched launches and resource diagnostics
 
-The default 128-SPP preset uses one render launch instead of repeatedly launching 8-SPP batches.
+Each 8 × 8 launch processes a bounded sample batch with resident RNG and framebuffer state. The console reports render-kernel registers, local and shared bytes, and theoretical occupancy from CUDA’s active-block estimate. The GPU-tested final build reported 122 registers per thread and 50% theoretical occupancy on the Tesla T4 at 768 × 314 and 256 SPP.
 
 ### Binary PPM output
 
@@ -526,15 +517,7 @@ P6 output avoids formatting every RGB value as decimal text, reducing CPU-side o
 
 ### GPU timing
 
-CUDA events measure the rendering section directly and report:
-
-```text
-GPU render time: <time> ms
-```
-
-This separates GPU rendering time from host-side file writing.
-
-> Exact speedups should be reported only from measured runs on the target NVIDIA GPU.
+CUDA events bracket each render launch. The console reports their sum as `kernel_ms` and also records host wall time, scene setup, RNG initialization, transfer, output, and checkpoint costs.
 
 ---
 
@@ -582,7 +565,7 @@ The perspective camera supports:
 - aperture
 - focus distance
 
-Current showcase configuration:
+Default and preview camera:
 
 ```cpp
 vec lookfrom(4.80f, 3.20f, 0.90f);
@@ -591,98 +574,76 @@ const float vfov = 58.0f;
 const float aperture = 0.0f;
 ```
 
-Depth of field remains implemented and can be enabled by increasing the aperture.
+The zero-aperture fast path skips lens-disk sampling. The horizontal-FOV framing mode adjusts vertical FOV to preserve the preview's horizontal angle at the requested aspect ratio.
 
 ---
 
 ## Current Rendering Configuration
 
-| Parameter | Current value | Purpose |
-|---|---:|---|
-| Image width | `1500` | Output width |
-| Image height | `613` | Derived from 22:9 aspect ratio |
-| Aspect ratio | `22:9` | Wide cinematic composition |
-| Samples per pixel | `128` | Current reference-matched showcase quality |
-| Samples per batch | `128` | One default batch |
-| Max path depth | `30` | Hard path-length limit |
-| Russian roulette start | `4` | Start depth for probabilistic termination |
-| CUDA block | `8 × 8` | Current render-kernel block size |
-| Vertical FOV | `58°` | Camera field of view |
-| Aperture | `0.0` | Depth of field disabled |
-| Sampled spherical lights | `16` | Visible emitters and illumination-only NEE samples |
-| Volumetrics | `0` | Disabled for the beauty preset |
-| Output | `image.ppm` | Binary P6 PPM |
+| Parameter | Default render | Preview | High-resolution showcase configuration |
+|---|---:|---:|---:|
+| Frame | 1500 × 613 | 768 × 314 | 3000 × 1500 |
+| Target SPP | 128 | 8, overridable | 1024 |
+| Batch size | 8 | 4 | 4 |
+| Framing | 22:9 camera aspect | 22:9 camera aspect | 2:1, horizontal FOV preserved |
+| Seed | 1234 | 1234 | 1234 |
+| Execution | Whole frame | Whole frame | 12 tiles of 750 × 500 |
+
+All presets use an **8 × 8** block, a depth cap of **24**, Russian roulette from **depth 4**, and a zero-aperture camera. Optional volumes and the floor postfilter are disabled.
 
 ---
 
 ## Rendering Quality
 
-The default configuration is intended for **scene validation and GPU experimentation**.
-
-For higher-quality renders, increase SPP:
-
-```cpp
-const int samples_per_pixel = 512;
-const int samples_per_batch = 32;
-```
-
-or:
-
-```cpp
-const int samples_per_pixel = 1024;
-const int samples_per_batch = 32;
-```
-
-Higher SPP reduces Monte Carlo noise but increases render time.
+Increase SPP with the custom render command for cleaner glossy and dim regions. Shorter sample batches reduce the duration of individual launches. Checkpoint cadence controls how often progressive state is copied and written to disk.
 
 ---
 
 ## Color Processing and Output
 
-After rendering:
+1. Copy the accumulated FP64 framebuffer to the host and divide by completed SPP.
+2. If requested, write a linear RGB PFM as 32-bit floats before display grading.
+3. Apply exposure **0.49** and saturation **1.08**, then the ACES-style highlight curve and $1/2.2$ display gamma.
+4. Quantize to 8-bit RGB and write binary **P6 PPM**. The optional floor-band filter is disabled by default.
 
-1. the framebuffer is copied from GPU to CPU memory
-2. accumulated radiance is averaged by SPP
-3. NaN values are sanitized
-4. exposure and saturation are adjusted
-5. ACES tone mapping rolls off highlights
-6. gamma correction is applied
-7. RGB values are converted to 8-bit
-8. edge-aware denoising is applied to the foreground floor
-9. the result is written to `image.ppm`
-
-The renderer writes binary PPM (`P6`).
+Without an explicit output path, each run creates a `gallery-run-<timestamp>-<attempt>/` directory. Smoke and preview write `gallery_refined_preview.ppm`. Normal and custom renders write `gallery_refined.ppm`. `--output` publishes PPM to the specified path on Linux, and `AETHERTRACE_LINEAR_PFM` selects a separate file for linear output. The PFM path is written directly.
 
 ---
 
-## Performance Notes
+## Performance and Validation
 
-Rendering cost depends primarily on:
+### Measured CUDA performance
 
-- image resolution
-- samples per pixel
-- average path depth
-- scene intersection cost
-- material complexity
-- light sampling
-- branch divergence
-- memory behavior
+| Comparison | Workload and conditions | CUDA kernel time |
+|---|---|---:|
+| Round 6 → Round 7 CUDA-only | 768 × 314, 32 SPP, four-SPP batches, medians across three matched seeds. Same sampling and scene, with integer thresholds and precomputed PMFs in the CUDA-only build. | 1.011× speedup, byte-identical linear output |
+| Round 7 → Round 8 | 768 × 314, 8 SPP, medians across three matched seeds. Includes the glossy fill sampler and scene/lighting changes. | 15.006 s → 10.228 s, 1.467× speedup |
+| Round 7 → Round 8 sampling-only | 768 × 314, 8 SPP, seed 1234, same scene. | 15.006 s → 10.093 s |
+| Final color and lighting freeze | 768 × 314, 256 SPP total, resumed from 128 SPP. | 350.6 s summed over both stages |
 
-The optimization pass therefore focuses on **reducing work per ray**, not simply reducing image quality.
+The measurements above used a Tesla T4 (compute capability 7.5) on Linux with CUDA 13.0.88. Times are summed CUDA render-event intervals. Scene construction, transfers, checkpoint I/O and output are measured separately.
 
-For serious profiling, use Nsight Compute and inspect:
+The Round 7 integrated VNDF build reduced median full-frame linear RGB MSE by **54.4%** at 32 SPP versus Round 6 under the matched three-seed T4 protocol above, using an independent 256-SPP reference. Measured efficiency, defined as $1/(\mathrm{MSE}\times\text{kernel seconds})$, improved **2.20×**. One 128-SPP run exposed a rare bright floor sample, which motivated the follow-up below.
 
-- achieved occupancy
-- register usage
-- branch efficiency
-- warp divergence
-- L1 / L2 behavior
-- memory throughput
-- instruction throughput
-- kernel stalls
-- roofline position
+### Reproduced glossy-light outlier
 
-The next major optimization direction is replacing device-side virtual dispatch with compact tagged geometry/material data and specialized intersection/shading paths.
+A native Tesla T4 replay of the 768 × 314, 128-SPP preview (seed 1234) traced the bright floor pixel at display coordinates (567, 300) to a virtual-light area sample aligned with the narrow GGX lobe. The isolated sampler change reduced the pixel from approximately linear RGB **(350, 545, 873)** to **(0.136, 0.209, 0.334)** at the same seed and scene. The new proposal reuses BSDF directions and preserves both valid shell crossings without a radiance clamp. Rare bright paths and residual noise remain possible.
+
+### Validation and provenance
+
+| Check | Recorded result |
+|---|---|
+| Host regression (Round 9) | 26,608 passing assertions and zero BVH or analytical mismatches across 271,152 rays. |
+| Native CUDA and emitter controls | Eight native regression checks, 52 GPU endpoint cases, optical controls and smoke passed in Round 9. The final freeze retained matching optical and endpoint controls. |
+| Compute Sanitizer | Final production smoke on the Tesla T4 reported zero errors and zero leaked bytes. |
+| Resume equivalence | A Round 9 3+4-SPP tile matched a continuous 7-SPP tile byte for byte. At 3000 × 1500, the final freeze stopped at 1 SPP and resumed to 2 SPP, with the selected region matching an independent tile bit for bit. |
+| Production preview | The final 768 × 314 verification reached 256 SPP with zero rejected nonfinite contributions or weights. |
+
+The engineering results are from the original GPU-tested production snapshots. The published, readability-formatted translation unit was checked against the original with CUDA token and preprocessing comparisons in the default and shadow-diagnostic configurations. CUDA diagnostic line numbers account for the recorded preprocessing differences.
+
+### High-resolution showcase
+
+The high-resolution workflow targets 3000 × 1500 at 1024 SPP with preserved horizontal FOV, 750 × 500 tiles, and seed 1234. The preserved Tesla T4 archive contains the completed 3000 × 1500, 512-SPP display PNG and its matching SHA-256 manifest. On the Tesla T4 with CUDA 13.0.88, the measured 3000 × 1500 one-SPP render and one-SPP resume took **21.18 s** and **21.22 s** of kernel time respectively. The reported **6.03-hour** projection for 1024 SPP extrapolates those two measurements and excludes checkpoint I/O and transfer.
 
 ---
 
@@ -693,7 +654,13 @@ AetherTrace/
 ├── .vscode/
 ├── assets/
 │   └── final_render_img.png
-├── include/
+├── include/                       # 15 production headers
+│   ├── aabb.h                     # slab intersection
+│   ├── bvh_node.h                 # hierarchy and traversal
+│   ├── material.h                 # scattering and emission
+│   ├── pdf.h                      # sampling distributions
+│   ├── progressive_checkpoint.h  # render CLI and persistence
+│   └── ...
 ├── src/
 │   └── main.cu
 ├── .gitignore
@@ -707,98 +674,126 @@ AetherTrace/
 
 ### Hardware
 
-A CUDA-capable NVIDIA GPU is required for native execution.
+Use an NVIDIA GPU supported by the installed CUDA Toolkit and a compatible driver. The recorded native configuration was a **Tesla T4**, compute capability **7.5**, with **CUDA 13.0.88** on Linux.
 
 ### Software
 
-- NVIDIA GPU driver compatible with the installed CUDA Toolkit
-- CUDA Toolkit
-- `nvcc`
-- compatible host C++ compiler
-- C++17-capable toolchain recommended
+- CUDA Toolkit with `nvcc`.
+- A CUDA-supported **C++17** host compiler and standard library, such as GCC on Linux or MSVC on Windows.
+- Linux for checkpoint/resume and the atomic `--output` path. Use a writable local filesystem that supports advisory locking, same-directory atomic rename and file/directory sync.
+
+Use `-arch=sm_75` for the T4. For another GPU, select its compute capability with an architecture flag supported by your CUDA Toolkit. Keep `-rdc=true` and link through `nvcc` for the device code and device-side object hierarchy. [NVIDIA CUDA Compiler Driver documentation](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-compiler-driver-nvcc/index.html)
 
 ---
 
 ## Build & Run
 
-From the project root:
-
 ### Compile
 
+From the repository root, build the normal renderer on Linux.
+
 ```bash
-nvcc -std=c++17 -O3 -Iinclude src/main.cu -o tracer
+nvcc -std=c++17 -O2 -lineinfo -rdc=true -Xptxas=-v -arch=sm_75 \
+  -Iinclude src/main.cu -o tracer
 ```
+
+For checkpointing, build from the exact source files you intend to resume with. This command hashes a deterministic, pathname-ordered manifest of the translation unit and all 15 headers as they exist on disk.
+
+```bash
+source_id=$(
+  set -o pipefail
+  printf '%s\n' src/main.cu include/*.h |
+    LC_ALL=C sort |
+    xargs -d '\n' sha256sum |
+    sha256sum | cut -d ' ' -f 1
+) || exit 1
+nvcc -std=c++17 -O2 -lineinfo -rdc=true -Xptxas=-v -arch=sm_75 \
+  "-DAETHERTRACE_SOURCE_ID=\"$source_id\"" -Iinclude src/main.cu -o tracer
+```
+
+Keep source bytes, including line endings, and the build toolchain and flags consistent across sessions. Prefer reusing the same executable with a matching CUDA runtime and GPU architecture. Regenerate the source ID after source changes or reformatting.
 
 ### Run
 
 ```bash
-./tracer
+./tracer                               # Default render, 1500 × 613 at 128 SPP
+./tracer --smoke                       # 64 × 26 at 1 SPP
+./tracer --preview 16                  # 768 × 314 at 16 SPP
+./tracer --render --width 1200 --height 600 --spp 64 --batch 4 \
+  --framing horizontal-fov
+./tracer --render --width 3000 --height 1500 --spp 1024 --batch 4 \
+  --framing horizontal-fov
+AETHERTRACE_LINEAR_PFM=preview.pfm ./tracer --preview
 ```
 
-Windows PowerShell:
+On Windows, use the normal single-step build in a CUDA-supported Visual Studio developer shell, replace the executable output argument with `-o tracer.exe`, and run `.\tracer.exe --smoke`. Generated PPM files use the renderer's run directories.
 
-```powershell
-.\tracer.exe
+### Save and resume a tile
+
+These Linux commands stop the lower-left 750 × 500 tile at 32 SPP and resume that tile to 1024 SPP. They use the checkpoint-enabled build and preserve the full-frame projection.
+
+```bash
+tile=(--render --width 3000 --height 1500 --framing horizontal-fov
+      --tile 0 0 750 500 --spp 1024 --batch 4 --seed 1234
+      --checkpoint tile-0-0.atckpt --checkpoint-batches 8)
+./tracer "${tile[@]}" --stop-after 32
+AETHERTRACE_LINEAR_PFM=tile-0-0.pfm \
+  ./tracer "${tile[@]}" --resume --output tile-0-0.ppm
 ```
-
-The renderer produces:
-
-```text
-image.ppm
-```
-
-and reports the GPU render time in the console.
 
 ---
 
 ## Google Colab
 
-The project can be compiled and run on a CUDA-enabled Colab runtime.
+Select a GPU runtime and open the repository in the notebook's local filesystem. Confirm the GPU and compiler with `nvidia-smi` and `nvcc --version`. From the repository root, run the following in a notebook cell for a T4.
 
 ```bash
-!nvcc -std=c++17 -O3 -Iinclude src/main.cu -o tracer
-!./tracer
+%%bash
+set -e
+nvcc -std=c++17 -O2 -lineinfo -rdc=true -Xptxas=-v -arch=sm_75 \
+  -Iinclude src/main.cu -o tracer
+./tracer --smoke
+./tracer --preview
 ```
 
-Enable a GPU runtime before compiling.
+For checkpointed Colab runs, use the source-identity build above in a Bash cell. Save to the runtime's local Linux filesystem and copy published checkpoints to persistent storage between sessions. Restore the checkpoint to local storage before resuming.
 
 ---
 
 ## Configuration
 
-Most rendering parameters are configured directly in `src/main.cu`.
+Use only one top-level mode. All named render settings follow `--render`.
 
-Important controls include:
-
-| Parameter | Purpose |
+| Control | Behavior |
 |---|---|
-| `image_width` | Output width |
-| `aspect_ratio` | Image framing |
-| `samples_per_pixel` | Monte Carlo quality |
-| `samples_per_batch` | Kernel launch granularity |
-| `lookfrom` | Camera position |
-| `lookat` | Camera target |
-| `vfov` | Camera field of view |
-| `aperture` | Depth-of-field strength |
-| `max_depth` | Maximum path length |
-| `rr_start_depth` | Russian-roulette start depth |
-| `ENABLE_VOLUMETRICS` | Optional volume layer |
-| Light positions | Spherical emitter placement |
-| Light radii | Spherical emitter size |
-| Material roughness | Metallic response |
-| Material albedo | Surface color |
+| `--smoke` | 64 × 26 and one sample per pixel. Takes no arguments. |
+| `--preview [SPP]` | 768 × 314. Optional positive SPP, default 8. |
+| `--render` | Custom mode. Requires `--width`, `--height`, `--spp` and `--framing`. |
+| `--width W`, `--height H` | Positive full-frame dimensions. Height is limited to 524,280 and total pixels to `INT_MAX`. |
+| `--spp N` | Positive cumulative target samples per pixel. |
+| `--batch N` | Positive samples per launch in custom mode, default 4. The final batch can be shorter. |
+| `--seed N` | Unsigned 64-bit RNG seed, default 1234. |
+| `--framing MODE` | `preview` fixes the camera aspect at 22:9. `vertical-fov` preserves the 58° vertical FOV at the requested aspect. `horizontal-fov` preserves the preview horizontal FOV at the requested aspect. |
+| `--tile X Y W H` | Render a rectangle inside the full frame, measured from its lower-left corner. Defaults to the whole frame. |
+| `--checkpoint PATH` | Enable Linux checkpoint publication. Use a fresh path for a new render. |
+| `--resume` | Restore from `--checkpoint PATH`. No separate path argument. |
+| `--stop-after N` | With a checkpoint, stop at this cumulative SPP, capped at the target. Zero disables the planned stop. On resume, a nonzero stop must exceed stored SPP. |
+| `--checkpoint-batches N` | Save every N launches with checkpointing enabled, default 1. A stop or completion also triggers a write. |
+| `--output PATH` | Atomically publish the P6 PPM to an explicit Linux path in an existing directory. Use a path distinct from the checkpoint. |
+| `AETHERTRACE_LINEAR_PFM=PATH` | Environment variable for separate, ungraded linear PFM output. |
+| `AETHERTRACE_BENCH_SEED=N` | Environment variable for the unsigned 64-bit seed in default, smoke and preview modes. Custom mode uses `--seed`. |
+
+Scene placement, material values, camera position, aperture, path depth, roulette and the volume and postfilter switches remain source-level settings.
 
 ---
 
 ## Numerical Robustness
 
-The renderer includes:
-
-- small ray epsilons to reduce self-intersection artifacts
-- padded custom AABBs for boundary robustness
-- NaN-safe output processing
-- refraction safety checks
-- explicit device-memory and object cleanup
+- **AABB and BVH intersections.** Slab tests validate bounds and ray inputs, handle parallel axes explicitly, and widen double-precision slab intervals outward to accommodate rounding. The BVH tightens the maximum hit distance after a closer hit and tests a duplicated single-object leaf once.
+- **Self-intersection.** Secondary origins move to the outgoing side of the surface by representable float steps. Exact axis-aligned planes receive a one-step offset along their plane axis.
+- **Emitter endpoints.** The physical-sphere support-plane test rejects back-facing, tangent and interior samples before filtering the sampled sphere from its shadow segment. Other geometry can still block that segment. Rectangles accept a matching front-facing emitter and face ID only near the segment endpoint.
+- **Sampling consistency.** Proposal PDFs use the probabilities encoded by the integer light-selection thresholds. Rectangle index selection uses rejection to keep all indices equiprobable.
+- **Diagnostics and accumulation.** The transport tracks rejected invalid contributions or weights and accumulates accepted linear RGB in FP64. The glossy virtual-shell estimator addresses the reproduced extreme sample by changing the proposal while retaining the shell integral.
 
 ---
 
@@ -864,20 +859,21 @@ The renderer includes:
 | Glass | Dielectric |
 | Fresnel | Schlick approximation |
 | Emission | Emissive materials |
-| Light sources | Multiple spherical lights |
+| Light sources | Registered spheres and rectangles, plus virtual fills |
 | Diffuse sampling | Cosine-weighted |
-| Light sampling | Power-weighted spherical-light sampling |
-| PDF strategy | Cosine-weighted diffuse continuation |
-| Direct lighting | Next Event Estimation on diffuse and glossy surfaces |
+| Light sampling | Precomputed selection PMFs and sphere/rectangle area proposals |
+| PDF strategy | Cosine-weighted diffuse and GGX VNDF continuation |
+| Direct lighting | NEE with power-heuristic MIS for registered endpoints |
 | Termination | Russian roulette + max depth |
 | Acceleration | BVH + AABB |
 | Geometry | Sphere, cuboid, triangle, triangular prism |
 | Rotation | Y / Z axis wrappers |
 | RNG state | Persistent per-pixel state |
 | Light metadata | CUDA constant memory |
-| Triangle optimization | Precomputed static data |
-| AABB optimization | Cached inverse ray direction |
-| Output | Binary P6 PPM |
+| Triangle setup | Precomputed face normals and stored edge vectors |
+| AABB intersection | Outward-rounded double-precision slabs |
+| Accumulation | FP64 RGB with persistent CURAND and Linux checkpoints |
+| Output | Binary P6 PPM and optional linear PFM |
 | GPU timing | CUDA events |
 | Optional volumes | Constant-medium / isotropic scattering |
 | Showcase volumes | Disabled |
@@ -888,15 +884,12 @@ The renderer includes:
 
 Potential next steps include:
 
-- Multiple Importance Sampling (MIS)
 - wavefront path tracing
 - compact data-oriented scene representation
 - removal of device virtual dispatch
 - specialized geometry-intersection kernels
 - improved GPU memory layouts
-- GPU-native BVH construction
 - texture and normal mapping
-- HDR image output
 - full-frame denoising
 - CUDA streams and asynchronous execution
 - persistent kernels
